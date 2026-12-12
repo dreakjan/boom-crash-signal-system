@@ -150,7 +150,7 @@ async def run_bot():
         raise ValueError("Telegram settings are missing")
 
     
-url = "wss://api.derivws.com/trading/v1/options/ws/public"
+    url =  "wss://api.derivws.com/trading/v1/options/ws/public"
                                                     
 
     async with aiohttp.ClientSession() as session:
