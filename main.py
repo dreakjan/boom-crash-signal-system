@@ -143,13 +143,15 @@ async def process_tick(session, symbol, price, epoch):
 
 
 async def run_bot():
-    if not APP_ID:
-        raise ValueError("DERIV_APP_ID is missing")
+
+    
 
     if not BOT_TOKEN or not PRIVATE_CHANNEL or not PUBLIC_CHANNEL:
         raise ValueError("Telegram settings are missing")
 
-    url = f"wss://ws.derivws.com/websockets/v3?app_id={APP_ID}"
+    
+url = "wss://api.derivws.com/trading/v1/options/ws/public"
+                                                    
 
     async with aiohttp.ClientSession() as session:
         while True:
