@@ -16,8 +16,8 @@ SYMBOLS = [
     "CRASH1000"
 ]
 
-DERIV_URL = f"wss://ws.derivws.com/websockets/v3?app_id={APP_ID}"
 
+DERIV_URL = "wss://api.derivws.com/trading/v1/options/ws/public"
 # TELEGRAM SETTINGS
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 PRIVATE_CHANNEL = os.getenv("PRIVATE_CHANNEL", "")
