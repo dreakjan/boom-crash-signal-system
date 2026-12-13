@@ -341,8 +341,6 @@ def save_candle(symbol, raw):
 
 
 async def run_bot():
-    if not APP_ID:
-        raise ValueError("DERIV_APP_ID is missing")
 
     if not BOT_TOKEN or not PRIVATE_CHANNEL or not PUBLIC_CHANNEL:
         raise ValueError("Telegram settings are missing")
