@@ -54,7 +54,6 @@ active_symbols = set()
 
 # =====================================================
 # MARKET FILTER
-# Only Boom, Crash, Volatility and Step Index
 # =====================================================
 
 def is_wanted_market(symbol):
@@ -89,7 +88,7 @@ def is_wanted_market(symbol):
 
 async def telegram_send(session, channel, message):
 
-    if not BOT_TOKEN or not channel:
+    if not channel or not BOT_TOKEN:
         print("Telegram configuration missing.")
         return
 
@@ -120,12 +119,7 @@ async def telegram_send(session, channel, message):
         print("Telegram error:", error)
 
 
-async def send_signal(
-    session,
-    symbol,
-    direction,
-    entry
-):
+async def send_signal(session, symbol, direction, entry):
 
     name = symbol_names.get(symbol, symbol)
 
@@ -165,17 +159,21 @@ async def send_result(
         "Duration: 5 Minutes"
     )
 
+    # Private channel: WIN, LOSS and DRAW
     await telegram_send(
         session,
         PRIVATE_CHANNEL,
         message
     )
 
-    await telegram_send(
-        session,
-        PUBLIC_CHANNEL,
-        message
-    )
+    # Public channel: WIN only
+    if result == "WIN":
+
+        await telegram_send(
+            session,
+            PUBLIC_CHANNEL,
+            message
+        )
 
 
 # =====================================================
@@ -305,13 +303,8 @@ def calculate_adx(candles, period=14):
         current = candles[i]
         previous = candles[i - 1]
 
-        up = (
-            current["high"] - previous["high"]
-        )
-
-        down = (
-            previous["low"] - current["low"]
-        )
+        up = current["high"] - previous["high"]
+        down = previous["low"] - current["low"]
 
         plus_dm.append(
             up if up > down and up > 0 else 0
@@ -339,20 +332,13 @@ def calculate_adx(candles, period=14):
 
         start = i - period + 1
 
-        tr_sum = sum(
-            true_ranges[start:i + 1]
-        )
+        tr_sum = sum(true_ranges[start:i + 1])
 
         if tr_sum <= 0:
             continue
 
-        plus_sum = sum(
-            plus_dm[start:i + 1]
-        )
-
-        minus_sum = sum(
-            minus_dm[start:i + 1]
-        )
+        plus_sum = sum(plus_dm[start:i + 1])
+        minus_sum = sum(minus_dm[start:i + 1])
 
         plus_di = 100 * plus_sum / tr_sum
         minus_di = 100 * minus_sum / tr_sum
@@ -507,17 +493,8 @@ def analyze_market(symbol):
     if candle_range > current_atr * MAX_CANDLE_ATR:
         return None
 
-    # 5-minute and 15-minute confirmation
-
-    candles_5m = aggregate_candles(
-        candles,
-        5
-    )
-
-    candles_15m = aggregate_candles(
-        candles,
-        15
-    )
+    candles_5m = aggregate_candles(candles, 5)
+    candles_15m = aggregate_candles(candles, 15)
 
     if len(candles_5m) < 25:
         return None
@@ -526,13 +503,11 @@ def analyze_market(symbol):
         return None
 
     close_5m = [
-        item["close"]
-        for item in candles_5m
+        item["close"] for item in candles_5m
     ]
 
     close_15m = [
-        item["close"]
-        for item in candles_15m
+        item["close"] for item in candles_15m
     ]
 
     fast_5m = calculate_ema(close_5m, 9)
@@ -554,8 +529,6 @@ def analyze_market(symbol):
 
     previous_close = candles[-2]["close"]
 
-    # UP SIGNAL
-
     if (
         fast > slow > trend
         and current["close"] > fast
@@ -566,8 +539,6 @@ def analyze_market(symbol):
         and fast_15m > slow_15m
     ):
         return "UP"
-
-    # DOWN SIGNAL
 
     if (
         fast < slow < trend
@@ -655,10 +626,7 @@ async def process_closed_candle(
 
     now = time.time()
 
-    previous = last_signal_time.get(
-        symbol,
-        0
-    )
+    previous = last_signal_time.get(symbol, 0)
 
     if now - previous < COOLDOWN_SECONDS:
         return
@@ -697,14 +665,9 @@ async def process_closed_candle(
 # SAVE LIVE CANDLE
 # =====================================================
 
-async def save_candle(
-    session,
-    symbol,
-    candle
-):
+async def save_candle(session, symbol, candle):
 
     data = market_data[symbol]
-
     epoch = int(candle["epoch"])
 
     if not data:
@@ -746,7 +709,7 @@ async def save_candle(
 
 
 # =====================================================
-# DISCOVER ONLY REQUIRED MARKETS
+# DISCOVER REQUIRED MARKETS ONLY
 # =====================================================
 
 async def discover_markets(ws):
@@ -790,15 +753,10 @@ async def discover_markets(ws):
             if not is_wanted_market(symbol):
                 continue
 
-            # Ignore closed or suspended markets
-
             if item.get("exchange_is_open") == 0:
                 continue
 
-            if item.get("is_trading_suspended") in (
-                1,
-                True
-            ):
+            if item.get("is_trading_suspended") in (1, True):
                 continue
 
             name = (
@@ -808,14 +766,13 @@ async def discover_markets(ws):
             )
 
             symbol_names[symbol] = name
-
             selected.append(symbol)
 
         selected = sorted(set(selected))
 
         if not selected:
             raise RuntimeError(
-                "No open Boom, Crash, Volatility or Step markets found."
+                "No open selected markets found."
             )
 
         print(
@@ -829,7 +786,7 @@ async def discover_markets(ws):
 
 
 # =====================================================
-# SUBSCRIBE ONLY SELECTED MARKETS
+# SUBSCRIBE SELECTED MARKETS
 # =====================================================
 
 async def subscribe_markets(ws, symbols):
@@ -837,7 +794,6 @@ async def subscribe_markets(ws, symbols):
     for index, symbol in enumerate(symbols):
 
         req_id = 1000 + index
-
         request_symbols[req_id] = symbol
 
         request = {
@@ -859,13 +815,9 @@ async def subscribe_markets(ws, symbols):
             symbol
         )
 
-        await asyncio.sleep(
-            SUBSCRIBE_DELAY
-        )
+        await asyncio.sleep(SUBSCRIBE_DELAY)
 
-    print(
-        "All selected market requests sent."
-    )
+    print("All selected market requests sent.")
 
 
 # =====================================================
@@ -902,12 +854,9 @@ async def handle_message(session, message):
 
     msg_type = data.get("msg_type")
 
-    # Historical candles
-
     if msg_type == "candles":
 
         if not symbol:
-
             symbol = (
                 data.get("echo_req", {})
                 .get("ticks_history")
@@ -953,8 +902,6 @@ async def handle_message(session, message):
                 f"History loaded: {symbol} "
                 f"({len(parsed)} candles)"
             )
-
-    # Live candles
 
     elif msg_type == "ohlc":
 
