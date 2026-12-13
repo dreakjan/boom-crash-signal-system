@@ -25,8 +25,6 @@ SYMBOLS = [
     "CRASH1000"
 ]
 
-WS_URL = f"wss://ws.derivws.com/websockets/v3?app_id={APP_ID}"
-
 TIMEFRAME = 60
 HISTORY_COUNT = 150
 
@@ -46,11 +44,19 @@ SL_ATR = 1.0
 
 ADX_MIN = 18
 
+WS_URL = (
+    f"wss://ws.derivws.com/websockets/v3"
+    f"?app_id={APP_ID}"
+) if APP_ID else None
+
 candles = defaultdict(list)
 live_candles = {}
+
 last_signal_time = defaultdict(float)
 pending = {}
 last_signal_candle = {}
+
+next_req_id = 100
 
 
 # ==========================================
@@ -72,16 +78,16 @@ async def send_telegram(session, channel, message):
                 "text": message,
                 "disable_web_page_preview": True
             },
-            timeout=aiohttp.ClientTimeout(total=15)
+            timeout=aiohttp.ClientTimeout(total=20)
         ) as response:
 
-            data = await response.json()
+            data = await response.json(content_type=None)
 
-            if not data.get("ok"):
+            if response.status != 200 or not data.get("ok"):
                 print("Telegram error:", data)
 
     except Exception as e:
-        print("Telegram sending error:", e)
+        print("Telegram sending error:", repr(e))
 
 
 async def private_message(session, message):
@@ -124,15 +130,8 @@ def calculate_rsi(values, period=14):
         for i in range(1, len(values))
     ]
 
-    gains = [
-        max(change, 0)
-        for change in changes
-    ]
-
-    losses = [
-        max(-change, 0)
-        for change in changes
-    ]
+    gains = [max(x, 0) for x in changes]
+    losses = [max(-x, 0) for x in changes]
 
     avg_gain = sum(gains[:period]) / period
     avg_loss = sum(losses[:period]) / period
@@ -240,8 +239,7 @@ def calculate_adx(data, period=14):
             dx = 0
         else:
             dx = (
-                abs(plus_di - minus_di)
-                / denominator
+                abs(plus_di - minus_di) / denominator
             ) * 100
 
         dx_values.append(dx)
@@ -281,16 +279,10 @@ def generate_signal(symbol):
 
     direction = None
 
-    if (
-        fast > middle > slow
-        and 52 <= rsi <= 68
-    ):
+    if fast > middle > slow and 52 <= rsi <= 68:
         direction = "BUY"
 
-    elif (
-        fast < middle < slow
-        and 32 <= rsi <= 48
-    ):
+    elif fast < middle < slow and 32 <= rsi <= 48:
         direction = "SELL"
 
     if direction is None:
@@ -331,17 +323,17 @@ async def open_signal(session, symbol, entry, epoch):
 
     if direction == "BUY":
 
-        sl = entry - (atr * SL_ATR)
-        tp1 = entry + (atr * TP1_ATR)
-        tp2 = entry + (atr * TP2_ATR)
-        tp3 = entry + (atr * TP3_ATR)
+        sl = entry - atr * SL_ATR
+        tp1 = entry + atr * TP1_ATR
+        tp2 = entry + atr * TP2_ATR
+        tp3 = entry + atr * TP3_ATR
 
     else:
 
-        sl = entry + (atr * SL_ATR)
-        tp1 = entry - (atr * TP1_ATR)
-        tp2 = entry - (atr * TP2_ATR)
-        tp3 = entry - (atr * TP3_ATR)
+        sl = entry + atr * SL_ATR
+        tp1 = entry - atr * TP1_ATR
+        tp2 = entry - atr * TP2_ATR
+        tp3 = entry - atr * TP3_ATR
 
     trade = {
         "symbol": symbol,
@@ -373,7 +365,6 @@ async def open_signal(session, symbol, entry, epoch):
         f"⏳ Waiting for live results..."
     )
 
-    # Entry signals go ONLY to private channel
     await private_message(session, message)
 
     print("NEW SIGNAL:", symbol, direction)
@@ -389,10 +380,8 @@ async def check_result(session, symbol, price):
         return
 
     trade = pending[symbol]
-
     direction = trade["direction"]
 
-    # Check stop loss first
     if direction == "BUY":
         sl_hit = price <= trade["sl"]
     else:
@@ -412,7 +401,6 @@ async def check_result(session, symbol, price):
             f"Result: LOSS"
         )
 
-        # Loss is private ONLY
         await private_message(session, message)
 
         del pending[symbol]
@@ -421,7 +409,6 @@ async def check_result(session, symbol, price):
 
         return
 
-    # Check all targets independently
     targets = [
         ("TP1", trade["tp1"]),
         ("TP2", trade["tp2"]),
@@ -454,10 +441,7 @@ async def check_result(session, symbol, price):
                 f"Result: WIN"
             )
 
-            # Private gets every successful target
             await private_message(session, message)
-
-            # Public gets ONLY successful targets
             await public_message(session, message)
 
             print(symbol, target_name, "HIT")
@@ -519,13 +503,13 @@ async def process_tick(session, symbol, tick):
 
     if minute > current["minute"]:
 
-        # Close previous candle
         candles[symbol].append(current.copy())
 
         if len(candles[symbol]) > 300:
             candles[symbol] = candles[symbol][-300:]
 
-        # Start new candle
+        closed_epoch = current["minute"] * TIMEFRAME
+
         live_candles[symbol] = {
             "minute": minute,
             "open": price,
@@ -534,26 +518,28 @@ async def process_tick(session, symbol, tick):
             "close": price
         }
 
-        # Generate signal only on a new closed candle
         await open_signal(
             session,
             symbol,
             price,
-            current["minute"]
+            closed_epoch
         )
 
 
 # ==========================================
-# DERIV HISTORICAL DATA
+# HISTORY LOADER
 # ==========================================
 
 async def load_history(ws):
 
+    global next_req_id
+
     requests = {}
 
-    for index, symbol in enumerate(SYMBOLS):
+    for symbol in SYMBOLS:
 
-        req_id = index + 1
+        next_req_id += 1
+        req_id = next_req_id
 
         requests[req_id] = symbol
 
@@ -571,7 +557,12 @@ async def load_history(ws):
 
     while remaining:
 
-        response = json.loads(await ws.recv())
+        raw = await asyncio.wait_for(
+            ws.recv(),
+            timeout=30
+        )
+
+        response = json.loads(raw)
 
         req_id = response.get("req_id")
 
@@ -580,7 +571,12 @@ async def load_history(ws):
 
         if "error" in response:
 
-            print("History error:", response["error"])
+            print(
+                "History API error:",
+                requests[req_id],
+                response["error"]
+            )
+
             remaining.remove(req_id)
             continue
 
@@ -601,7 +597,55 @@ async def load_history(ws):
 
         remaining.remove(req_id)
 
-        print("History loaded:", symbol, len(candles[symbol]))
+        print(
+            "History loaded:",
+            symbol,
+            len(candles[symbol])
+        )
+
+
+# ==========================================
+# TICK SUBSCRIPTIONS
+# ==========================================
+
+async def subscribe_ticks(ws):
+
+    global next_req_id
+
+    for symbol in SYMBOLS:
+
+        next_req_id += 1
+
+        await ws.send(json.dumps({
+            "ticks": symbol,
+            "subscribe": 1,
+            "req_id": next_req_id
+        }))
+
+        print("Subscription requested:", symbol)
+
+
+# ==========================================
+# CONNECTION ERROR LOGGER
+# ==========================================
+
+def log_connection_error(error):
+
+    print("CONNECTION ERROR:", repr(error))
+
+    response = getattr(error, "response", None)
+
+    if response is not None:
+
+        print(
+            "HTTP STATUS:",
+            getattr(response, "status_code", "Unknown")
+        )
+
+        print(
+            "HTTP HEADERS:",
+            getattr(response, "headers", "Unknown")
+        )
 
 
 # ==========================================
@@ -619,52 +663,83 @@ async def run_bot():
 
         raise ValueError(
             "Missing environment variables: "
-            "DERIV_APP_ID, BOT_TOKEN, PRIVATE_CHANNEL, PUBLIC_CHANNEL"
+            "DERIV_APP_ID, BOT_TOKEN, "
+            "PRIVATE_CHANNEL, PUBLIC_CHANNEL"
         )
 
-    async with aiohttp.ClientSession() as session:
+    reconnect_delay = 10
+    first_connection = True
+
+    timeout = aiohttp.ClientTimeout(total=20)
+
+    async with aiohttp.ClientSession(
+        timeout=timeout
+    ) as session:
 
         while True:
 
             try:
 
                 print("Connecting to Deriv...")
+                print("WebSocket URL:", "Deriv endpoint configured")
 
                 async with websockets.connect(
                     WS_URL,
-                    ping_interval=20,
-                    ping_timeout=20,
-                    close_timeout=10
+                    ping_interval=30,
+                    ping_timeout=30,
+                    close_timeout=15,
+                    open_timeout=30,
+                    max_size=2**20
                 ) as ws:
 
-                    print("Connected to Deriv!")
+                    print("CONNECTED TO DERIV SUCCESSFULLY")
+
+                    reconnect_delay = 10
 
                     await load_history(ws)
 
-                    for symbol in SYMBOLS:
+                    await subscribe_ticks(ws)
 
-                        await ws.send(json.dumps({
-                            "ticks": symbol,
-                            "subscribe": 1
-                        }))
+                    if first_connection:
 
-                    await private_message(
-                        session,
-                        "🟢 BOOM CRASH SIGNAL SYSTEM STARTED\n\n"
-                        "Deriv live connection established.\n"
-                        "TP1 / TP2 / TP3 tracking activated.\n"
-                        "Public channel: Winning TP results only."
-                    )
+                        await private_message(
+                            session,
+                            "🟢 BOOM CRASH SIGNAL SYSTEM STARTED\n\n"
+                            "Deriv live connection established.\n"
+                            "TP1 / TP2 / TP3 tracking activated.\n"
+                            "Public channel: Winning TP results only."
+                        )
 
-                    print("Live tick subscriptions started.")
+                        first_connection = False
+
+                    else:
+
+                        await private_message(
+                            session,
+                            "🔄 DERIV CONNECTION RESTORED\n\n"
+                            "Live tick subscriptions restarted."
+                        )
+
+                    print("LIVE TICK SUBSCRIPTIONS STARTED")
 
                     async for raw_message in ws:
 
-                        response = json.loads(raw_message)
+                        try:
+
+                            response = json.loads(raw_message)
+
+                        except json.JSONDecodeError:
+
+                            print("Invalid JSON received")
+                            continue
 
                         if "error" in response:
 
-                            print("Deriv API error:", response["error"])
+                            print(
+                                "DERIV API ERROR:",
+                                response["error"]
+                            )
+
                             continue
 
                         tick = response.get("tick")
@@ -677,20 +752,39 @@ async def run_bot():
                         if symbol not in SYMBOLS:
                             continue
 
-                        await process_tick(
-                            session,
-                            symbol,
-                            tick
-                        )
+                        try:
+
+                            await process_tick(
+                                session,
+                                symbol,
+                                tick
+                            )
+
+                        except Exception as tick_error:
+
+                            print(
+                                "TICK PROCESSING ERROR:",
+                                symbol,
+                                repr(tick_error)
+                            )
 
             except asyncio.CancelledError:
                 raise
 
             except Exception as e:
 
-                print("Connection error:", str(e))
+                log_connection_error(e)
 
-                await asyncio.sleep(10)
+                print(
+                    f"Reconnecting in {reconnect_delay} seconds..."
+                )
+
+                await asyncio.sleep(reconnect_delay)
+
+                reconnect_delay = min(
+                    reconnect_delay * 2,
+                    60
+                )
 
 
 # ==========================================
@@ -699,4 +793,17 @@ async def run_bot():
 
 if __name__ == "__main__":
 
-    asyncio.run(run_bot())
+    print("BOOM CRASH SIGNAL SYSTEM INITIALIZING")
+
+    try:
+
+        asyncio.run(run_bot())
+
+    except KeyboardInterrupt:
+
+        print("BOT STOPPED")
+
+    except Exception as fatal_error:
+
+        print("FATAL ERROR:", repr(fatal_error))
+        raise
