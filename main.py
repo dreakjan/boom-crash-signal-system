@@ -10,7 +10,7 @@ import aiohttp
 import websockets
 
 # ==========================================
-# CONFIGURATION
+# BOOM CRASH SIGNAL SYSTEM
 # ==========================================
 
 APP_ID = os.getenv("DERIV_APP_ID", "").strip()
@@ -18,7 +18,16 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 PRIVATE_CHANNEL = os.getenv("PRIVATE_CHANNEL", "").strip()
 PUBLIC_CHANNEL = os.getenv("PUBLIC_CHANNEL", "").strip()
 
-WS_URL = f"wss://ws.derivws.com/websockets/v3?app_id={APP_ID}"
+# Current official public market-data endpoint
+PUBLIC_WS_URL = (
+    "wss://api.derivws.com/trading/v1/options/ws/public"
+)
+
+# Legacy endpoint as optional fallback
+LEGACY_WS_URL = (
+    f"wss://ws.derivws.com/websockets/v3?app_id={APP_ID}"
+    if APP_ID else None
+)
 
 RESULT_SECONDS = 300
 COOLDOWN_SECONDS = 900
@@ -27,6 +36,9 @@ MAX_HISTORY = 200
 EMA_FAST = 9
 EMA_SLOW = 21
 EMA_TREND = 50
+
+RSI_PERIOD = 14
+ATR_PERIOD = 14
 
 TP_ATR = 2.0
 SL_ATR = 1.5
@@ -56,19 +68,24 @@ http_session = None
 # ==========================================
 
 async def telegram_send(message):
-    global http_session
+
+    if not BOT_TOKEN or http_session is None:
+        print("Telegram configuration missing.")
+        return
+
+    url = (
+        f"https://api.telegram.org/"
+        f"bot{BOT_TOKEN}/sendMessage"
+    )
 
     for channel in dict.fromkeys(
         [PRIVATE_CHANNEL, PUBLIC_CHANNEL]
     ):
+
         if not channel:
             continue
 
         try:
-            url = (
-                f"https://api.telegram.org/"
-                f"bot{BOT_TOKEN}/sendMessage"
-            )
 
             async with http_session.post(
                 url,
@@ -83,24 +100,34 @@ async def telegram_send(message):
                 data = await response.json()
 
                 if not data.get("ok"):
-                    print("Telegram error:", data)
+                    print(
+                        "Telegram error:",
+                        data
+                    )
 
         except Exception as error:
-            print("Telegram sending error:", error)
+
+            print(
+                "Telegram send error:",
+                str(error)
+            )
 
 
 # ==========================================
-# INDICATORS
+# EMA
 # ==========================================
 
 def ema(values, period):
+
     if len(values) < period:
         return None
 
     multiplier = 2 / (period + 1)
+
     result = sum(values[:period]) / period
 
     for value in values[period:]:
+
         result = (
             value * multiplier
             + result * (1 - multiplier)
@@ -109,7 +136,12 @@ def ema(values, period):
     return result
 
 
-def rsi(values, period=14):
+# ==========================================
+# RSI
+# ==========================================
+
+def rsi(values, period=RSI_PERIOD):
+
     if len(values) < period + 1:
         return None
 
@@ -120,20 +152,36 @@ def rsi(values, period=14):
 
     recent = changes[-period:]
 
-    gains = [max(x, 0) for x in recent]
-    losses = [max(-x, 0) for x in recent]
+    gains = [
+        max(change, 0)
+        for change in recent
+    ]
+
+    losses = [
+        max(-change, 0)
+        for change in recent
+    ]
 
     avg_gain = sum(gains) / period
     avg_loss = sum(losses) / period
+
+    if avg_gain == 0 and avg_loss == 0:
+        return 50.0
 
     if avg_loss == 0:
         return 100.0
 
     rs = avg_gain / avg_loss
+
     return 100 - (100 / (1 + rs))
 
 
-def atr(values, period=14):
+# ==========================================
+# ATR
+# ==========================================
+
+def atr(values, period=ATR_PERIOD):
+
     if len(values) < period + 1:
         return None
 
@@ -159,12 +207,19 @@ def generate_signal(symbol, name, category):
     fast = ema(data, EMA_FAST)
     slow = ema(data, EMA_SLOW)
     trend = ema(data, EMA_TREND)
+
     current_rsi = rsi(data)
     current_atr = atr(data)
 
     if any(
-        x is None
-        for x in [fast, slow, trend, current_rsi, current_atr]
+        value is None
+        for value in [
+            fast,
+            slow,
+            trend,
+            current_rsi,
+            current_atr
+        ]
     ):
         return None
 
@@ -228,13 +283,17 @@ def generate_signal(symbol, name, category):
 async def open_signal(symbol, signal):
 
     direction = signal["direction"]
+
     entry = signal["entry"]
     volatility = signal["atr"]
 
     if direction == "BUY":
+
         tp = entry + volatility * TP_ATR
         sl = entry - volatility * SL_ATR
+
     else:
+
         tp = entry - volatility * TP_ATR
         sl = entry + volatility * SL_ATR
 
@@ -249,16 +308,17 @@ async def open_signal(symbol, signal):
     }
 
     active_trades[symbol] = trade
+
     last_signal[symbol] = time.time()
 
     message = (
         "📊 NEW SIGNAL\n\n"
         f"Index: {trade['name']}\n"
         f"Symbol: {symbol}\n"
-        f"Direction: {direction}\n"
+        f"Direction: {direction}\n\n"
         f"Entry: {entry}\n"
-        f"TP: {tp}\n"
-        f"SL: {sl}\n"
+        f"Take Profit: {tp}\n"
+        f"Stop Loss: {sl}\n"
         f"RSI: {signal['rsi']:.2f}\n\n"
         "Strategy: EMA + RSI + ATR\n"
         "Mode: SIGNAL ONLY\n"
@@ -266,6 +326,7 @@ async def open_signal(symbol, signal):
     )
 
     print(message)
+
     await telegram_send(message)
 
 
@@ -281,6 +342,7 @@ async def check_result(symbol, price):
         return
 
     direction = trade["direction"]
+
     result = None
 
     if direction == "BUY":
@@ -304,21 +366,26 @@ async def check_result(symbol, price):
     if result is None and elapsed >= RESULT_SECONDS:
 
         if direction == "BUY":
-            result = (
-                "TIME EXIT - PROFIT"
-                if price > trade["entry"]
-                else "TIME EXIT - LOSS"
-                if price < trade["entry"]
-                else "TIME EXIT - BREAKEVEN"
-            )
+
+            if price > trade["entry"]:
+                result = "TIME EXIT - PROFIT"
+
+            elif price < trade["entry"]:
+                result = "TIME EXIT - LOSS"
+
+            else:
+                result = "TIME EXIT - BREAKEVEN"
+
         else:
-            result = (
-                "TIME EXIT - PROFIT"
-                if price < trade["entry"]
-                else "TIME EXIT - LOSS"
-                if price > trade["entry"]
-                else "TIME EXIT - BREAKEVEN"
-            )
+
+            if price < trade["entry"]:
+                result = "TIME EXIT - PROFIT"
+
+            elif price > trade["entry"]:
+                result = "TIME EXIT - LOSS"
+
+            else:
+                result = "TIME EXIT - BREAKEVEN"
 
     if result:
 
@@ -342,30 +409,37 @@ async def check_result(symbol, price):
         )
 
         print(message)
+
+        # Both channels receive every result
         await telegram_send(message)
 
         del active_trades[symbol]
 
 
 # ==========================================
-# DISCOVER SELECTED SYMBOLS
+# SYMBOL DISCOVERY
 # ==========================================
 
 async def get_symbols(ws):
 
     await ws.send(json.dumps({
         "active_symbols": "brief",
-        "product_type": "basic",
         "req_id": 1
     }))
 
     while True:
 
-        response = json.loads(await ws.recv())
+        response = json.loads(
+            await ws.recv()
+        )
 
         if response.get("error"):
+
             raise RuntimeError(
-                response["error"]["message"]
+                response["error"].get(
+                    "message",
+                    "Active symbols error"
+                )
             )
 
         if response.get("msg_type") == "active_symbols":
@@ -375,39 +449,52 @@ async def get_symbols(ws):
 
     for item in response.get("active_symbols", []):
 
-        name = item.get("display_name", "").strip()
+        name = item.get(
+            "display_name", ""
+        ).strip()
+
         symbol = item.get("symbol")
 
         if name in INDEX_NAMES and symbol:
+
             selected[symbol] = (
                 name,
                 INDEX_NAMES[name]
             )
 
     found_names = [
-        value[0] for value in selected.values()
+        value[0]
+        for value in selected.values()
     ]
 
     missing = [
-        name for name in INDEX_NAMES
+        name
+        for name in INDEX_NAMES
         if name not in found_names
     ]
 
     if missing:
-        print("Missing indices:", missing)
-
-    if not selected:
-        raise RuntimeError(
-            "No selected Deriv indices were found."
+        print(
+            "WARNING - Missing selected indices:",
+            missing
         )
 
-    print("Selected markets:", selected)
+    if not selected:
+
+        raise RuntimeError(
+            "No selected indices found in Deriv API."
+        )
+
+    print("Selected indices:")
+
+    for symbol, details in selected.items():
+        print(symbol, details[0])
 
     return selected
 
 
 # ==========================================
-# LOAD INITIAL PRICE HISTORY
+# INITIAL HISTORY
 # ==========================================
 
 async def load_history(ws, symbol, req_id):
@@ -422,29 +509,38 @@ async def load_history(ws, symbol, req_id):
 
     while True:
 
-        response = json.loads(await ws.recv())
+        response = json.loads(
+            await ws.recv()
+        )
 
         if response.get("req_id") != req_id:
             continue
 
         if response.get("error"):
+
             print(
                 "History error:",
                 symbol,
                 response["error"]
             )
+
             return
 
         history = response.get("history", {})
+
         values = history.get("prices", [])
 
         for value in values:
-            prices[symbol].append(float(value))
+
+            prices[symbol].append(
+                float(value)
+            )
 
         print(
             f"History loaded: {symbol}, "
             f"{len(values)} prices"
         )
+
         return
 
 
@@ -455,24 +551,29 @@ async def load_history(ws, symbol, req_id):
 async def keep_alive(ws):
 
     while True:
+
         await asyncio.sleep(30)
 
         try:
+
             await ws.send(json.dumps({
                 "ping": 1
             }))
+
         except Exception:
             return
 
 
 # ==========================================
-# WEBSOCKET CONNECTION
+# CONNECT TO DERIV
 # ==========================================
 
-async def run_connection():
+async def run_connection(url):
+
+    print("Using endpoint:", url)
 
     async with websockets.connect(
-        WS_URL,
+        url,
         open_timeout=30,
         close_timeout=15,
         ping_interval=20,
@@ -484,7 +585,7 @@ async def run_connection():
 
         selected = await get_symbols(ws)
 
-        # Load initial history before subscribing
+        # Load history
         req_id = 10
 
         for symbol in selected:
@@ -497,7 +598,7 @@ async def run_connection():
 
             req_id += 1
 
-        # Subscribe to selected indices only
+        # Subscribe only selected indices
         for symbol in selected:
 
             await ws.send(json.dumps({
@@ -514,9 +615,9 @@ async def run_connection():
             await telegram_send(
                 "✅ SIGNAL SYSTEM CONNECTED\n\n"
                 f"Selected indices: {len(selected)}\n"
-                "Both channels receive all signals "
-                "and all results.\n"
-                "Mode: Signal Only"
+                "Private channel: ALL SIGNALS + RESULTS\n"
+                "Public channel: ALL SIGNALS + RESULTS\n"
+                "Mode: SIGNAL ONLY"
             )
 
             print("Signal system is running.")
@@ -524,13 +625,16 @@ async def run_connection():
             while True:
 
                 raw = await ws.recv()
+
                 response = json.loads(raw)
 
                 if response.get("error"):
+
                     print(
                         "Deriv API error:",
                         response["error"]
                     )
+
                     continue
 
                 tick = response.get("tick")
@@ -547,14 +651,17 @@ async def run_connection():
 
                 prices[symbol].append(price)
 
+                # Check current trade
                 await check_result(
                     symbol,
                     price
                 )
 
+                # One active signal per index
                 if symbol in active_trades:
                     continue
 
+                # Cooldown
                 if (
                     time.time() - last_signal[symbol]
                     < COOLDOWN_SECONDS
@@ -570,6 +677,7 @@ async def run_connection():
                 )
 
                 if signal:
+
                     await open_signal(
                         symbol,
                         signal
@@ -581,75 +689,104 @@ async def run_connection():
 
             try:
                 await keepalive_task
+
             except asyncio.CancelledError:
                 pass
 
 
 # ==========================================
-# START WITH AUTOMATIC RECONNECT
+# AUTOMATIC RECONNECTION
 # ==========================================
 
 async def main():
 
     global http_session
 
-    if not APP_ID:
-        raise RuntimeError("DERIV_APP_ID is missing")
-
     if not BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN is missing")
 
-    if not PRIVATE_CHANNEL or not PUBLIC_CHANNEL:
-        raise RuntimeError(
-            "PRIVATE_CHANNEL or PUBLIC_CHANNEL is missing"
-        )
+    if not PRIVATE_CHANNEL:
+        raise RuntimeError("PRIVATE_CHANNEL is missing")
+
+    if not PUBLIC_CHANNEL:
+        raise RuntimeError("PUBLIC_CHANNEL is missing")
+
+    # Try new public endpoint first
+    endpoints = [PUBLIC_WS_URL]
+
+    # Legacy endpoint is only a fallback
+    if LEGACY_WS_URL:
+        endpoints.append(LEGACY_WS_URL)
 
     http_session = aiohttp.ClientSession()
 
     delay = 5
-    max_delay = 120
 
     try:
 
         while True:
 
-            try:
+            connected = False
 
-                print("Connecting to Deriv...")
+            for endpoint in endpoints:
 
-                await run_connection()
+                try:
 
-                delay = 5
+                    print(
+                        "Connecting to Deriv..."
+                    )
 
-            except asyncio.CancelledError:
-                raise
+                    await run_connection(endpoint)
 
-            except Exception as error:
+                    connected = True
+                    delay = 5
 
-                print(
-                    f"Connection failed: {type(error).__name__}: "
-                    f"{error}"
-                )
+                    break
 
-                print(
-                    f"Reconnecting in {delay} seconds..."
-                )
+                except asyncio.CancelledError:
+                    raise
 
-                await asyncio.sleep(
+                except Exception as error:
+
+                    print(
+                        "Connection failed:",
+                        type(error).__name__,
+                        str(error)
+                    )
+
+            if not connected:
+
+                wait_time = (
                     delay + random.uniform(0, 3)
                 )
 
-                delay = min(delay * 2, max_delay)
+                print(
+                    f"Reconnecting in "
+                    f"{wait_time:.1f} seconds..."
+                )
+
+                await asyncio.sleep(wait_time)
+
+                delay = min(
+                    delay * 2,
+                    120
+                )
 
     finally:
 
         await http_session.close()
 
 
+# ==========================================
+# START PROGRAM
+# ==========================================
+
 if __name__ == "__main__":
 
     try:
+
         asyncio.run(main())
 
     except KeyboardInterrupt:
+
         print("System stopped.")
