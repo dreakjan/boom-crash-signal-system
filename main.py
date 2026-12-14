@@ -1,118 +1,206 @@
 
-import asyncio
-import json
 import os
+import re
+import json
 import time
+import asyncio
 from collections import defaultdict
 
 import aiohttp
 import websockets
 
 
-# ==========================================
+# =====================================================
 # CONFIGURATION
-# ==========================================
+# =====================================================
 
-APP_ID = os.getenv("DERIV_APP_ID")
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-PRIVATE_CHANNEL = os.getenv("PRIVATE_CHANNEL")
-PUBLIC_CHANNEL = os.getenv("PUBLIC_CHANNEL")
+DERIV_URL = "wss://api.derivws.com/trading/v1/options/ws/public"
 
-SYMBOLS = [
-    "BOOM500",
-    "BOOM1000",
-    "CRASH500",
-    "CRASH1000"
-]
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+PRIVATE_CHANNEL = os.getenv("PRIVATE_CHANNEL", "")
+PUBLIC_CHANNEL = os.getenv("PUBLIC_CHANNEL", "")
 
-WS_URL = f"wss://ws.derivws.com/websockets/v3?app_id={APP_ID}"
+GRANULARITY = 60
+HISTORY_COUNT = 500
 
-TIMEFRAME = 60
-HISTORY_COUNT = 150
+SIGNAL_DURATION = 300
+COOLDOWN_SECONDS = 900
 
 FAST_EMA = 9
-MID_EMA = 21
-SLOW_EMA = 50
+SLOW_EMA = 21
+TREND_EMA = 50
 
 RSI_PERIOD = 14
 ADX_PERIOD = 14
+ATR_PERIOD = 14
 
-RESULT_COOLDOWN = 900
+MIN_CANDLES = 100
+MIN_ADX = 22
+MIN_BODY_RATIO = 0.50
+MAX_CANDLE_ATR = 2.5
 
-TP1_ATR = 0.8
-TP2_ATR = 1.3
-TP3_ATR = 1.8
-SL_ATR = 1.0
+SUBSCRIBE_DELAY = 1.2
+RECONNECT_SECONDS = 10
 
-ADX_MIN = 18
+market_data = defaultdict(list)
+last_candle_epoch = {}
+last_signal_time = {}
+pending_signals = {}
 
-candles = defaultdict(list)
-live_candles = {}
-last_signal_time = defaultdict(float)
-pending = {}
-last_signal_candle = {}
+symbol_names = {}
+request_symbols = {}
+active_symbols = set()
 
 
-# ==========================================
+# =====================================================
+# MARKET FILTER
+# =====================================================
+
+def is_wanted_market(symbol):
+
+    if re.fullmatch(r"(BOOM|CRASH)\d+N?", symbol):
+        return True
+
+    if re.fullmatch(r"R_(10|25|50|75|100)", symbol):
+        return True
+
+    if re.fullmatch(
+        r"1HZ(10|25|50|75|100|150|200|250|300)V",
+        symbol
+    ):
+        return True
+
+    if re.fullmatch(r"stpRNG[2-5]?", symbol):
+        return True
+
+    if re.fullmatch(
+        r"STPIDX(100|200|300|400|500)",
+        symbol
+    ):
+        return True
+
+    return False
+
+
+# =====================================================
 # TELEGRAM
-# ==========================================
+# =====================================================
 
-async def send_telegram(session, channel, message):
+async def telegram_send(session, channel, message):
 
-    if not channel:
+    if not channel or not BOT_TOKEN:
+        print("Telegram configuration missing.")
         return
 
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    url = (
+        f"https://api.telegram.org/bot"
+        f"{BOT_TOKEN}/sendMessage"
+    )
 
     try:
+
         async with session.post(
             url,
             json={
                 "chat_id": channel,
-                "text": message,
-                "disable_web_page_preview": True
+                "text": message
             },
-            timeout=aiohttp.ClientTimeout(total=15)
+            timeout=aiohttp.ClientTimeout(total=20)
         ) as response:
 
-            data = await response.json()
+            result = await response.text()
 
-            if not data.get("ok"):
-                print("Telegram error:", data)
+            if response.status != 200:
+                print("Telegram error:", result)
+            else:
+                print("Telegram message sent.")
 
-    except Exception as e:
-        print("Telegram sending error:", e)
-
-
-async def private_message(session, message):
-    await send_telegram(session, PRIVATE_CHANNEL, message)
+    except Exception as error:
+        print("Telegram error:", error)
 
 
-async def public_message(session, message):
-    await send_telegram(session, PUBLIC_CHANNEL, message)
+async def send_signal(session, symbol, direction, entry):
+
+    name = symbol_names.get(symbol, symbol)
+
+    message = (
+        "🚨 SIGNAL\n"
+        f"Market: {name}\n"
+        f"Direction: {direction}\n"
+        f"Entry Price: {entry}\n"
+        "Duration: 5 Minutes"
+    )
+
+    await telegram_send(
+        session,
+        PRIVATE_CHANNEL,
+        message
+    )
 
 
-# ==========================================
-# INDICATORS
-# ==========================================
+async def send_result(
+    session,
+    symbol,
+    direction,
+    entry,
+    exit_price,
+    result
+):
 
-def ema(values, period):
+    name = symbol_names.get(symbol, symbol)
+
+    message = (
+        "📊 RESULT\n"
+        f"Market: {name}\n"
+        f"Direction: {direction}\n"
+        f"Entry Price: {entry}\n"
+        f"Exit Price: {exit_price}\n"
+        f"Result: {result}\n"
+        "Duration: 5 Minutes"
+    )
+
+    # Private channel: WIN, LOSS and DRAW
+    await telegram_send(
+        session,
+        PRIVATE_CHANNEL,
+        message
+    )
+
+    # Public channel: WIN only
+    if result == "WIN":
+
+        await telegram_send(
+            session,
+            PUBLIC_CHANNEL,
+            message
+        )
+
+
+# =====================================================
+# EMA
+# =====================================================
+
+def calculate_ema(values, period):
 
     if len(values) < period:
         return None
 
+    result = sum(values[:period]) / period
     multiplier = 2 / (period + 1)
 
-    result = sum(values[:period]) / period
-
     for value in values[period:]:
+
         result = (
-            value * multiplier
-            + result * (1 - multiplier)
+            (value - result) * multiplier
+            + result
         )
 
     return result
 
+
+# =====================================================
+# RSI
+# =====================================================
 
 def calculate_rsi(values, period=14):
 
@@ -155,94 +243,115 @@ def calculate_rsi(values, period=14):
     return 100 - (100 / (1 + rs))
 
 
-def calculate_atr(data, period=14):
+# =====================================================
+# ATR
+# =====================================================
 
-    if len(data) <= period:
+def calculate_atr(candles, period=14):
+
+    if len(candles) < period + 1:
         return None
 
-    trs = []
+    ranges = []
 
-    for i in range(1, len(data)):
+    for i in range(1, len(candles)):
 
-        high = data[i]["high"]
-        low = data[i]["low"]
-        previous_close = data[i - 1]["close"]
+        current = candles[i]
+        previous = candles[i - 1]
 
         tr = max(
-            high - low,
-            abs(high - previous_close),
-            abs(low - previous_close)
+            current["high"] - current["low"],
+            abs(
+                current["high"] - previous["close"]
+            ),
+            abs(
+                current["low"] - previous["close"]
+            )
         )
 
-        trs.append(tr)
+        ranges.append(tr)
 
-    return sum(trs[-period:]) / period
+    if len(ranges) < period:
+        return None
+
+    result = sum(ranges[:period]) / period
+
+    for value in ranges[period:]:
+
+        result = (
+            result * (period - 1) + value
+        ) / period
+
+    return result
 
 
-def calculate_adx(data, period=14):
+# =====================================================
+# ADX
+# =====================================================
 
-    if len(data) < period * 2 + 1:
+def calculate_adx(candles, period=14):
+
+    if len(candles) < period * 2 + 1:
         return None
 
     plus_dm = []
     minus_dm = []
-    tr_values = []
+    true_ranges = []
 
-    for i in range(1, len(data)):
+    for i in range(1, len(candles)):
 
-        up_move = (
-            data[i]["high"] - data[i - 1]["high"]
-        )
+        current = candles[i]
+        previous = candles[i - 1]
 
-        down_move = (
-            data[i - 1]["low"] - data[i]["low"]
-        )
+        up = current["high"] - previous["high"]
+        down = previous["low"] - current["low"]
 
         plus_dm.append(
-            up_move if up_move > down_move and up_move > 0 else 0
+            up if up > down and up > 0 else 0
         )
 
         minus_dm.append(
-            down_move if down_move > up_move and down_move > 0 else 0
+            down if down > up and down > 0 else 0
         )
 
-        tr_values.append(
-            max(
-                data[i]["high"] - data[i]["low"],
-                abs(data[i]["high"] - data[i - 1]["close"]),
-                abs(data[i]["low"] - data[i - 1]["close"])
+        tr = max(
+            current["high"] - current["low"],
+            abs(
+                current["high"] - previous["close"]
+            ),
+            abs(
+                current["low"] - previous["close"]
             )
         )
 
+        true_ranges.append(tr)
+
     dx_values = []
 
-    for i in range(period - 1, len(tr_values)):
+    for i in range(period - 1, len(true_ranges)):
 
         start = i - period + 1
-        end = i + 1
 
-        atr = sum(tr_values[start:end]) / period
+        tr_sum = sum(true_ranges[start:i + 1])
 
-        if atr == 0:
+        if tr_sum <= 0:
             continue
 
-        plus_di = (
-            sum(plus_dm[start:end]) / period
-        ) / atr * 100
+        plus_sum = sum(plus_dm[start:i + 1])
+        minus_sum = sum(minus_dm[start:i + 1])
 
-        minus_di = (
-            sum(minus_dm[start:end]) / period
-        ) / atr * 100
+        plus_di = 100 * plus_sum / tr_sum
+        minus_di = 100 * minus_sum / tr_sum
 
         denominator = plus_di + minus_di
 
         if denominator == 0:
-            dx = 0
-        else:
-            dx = (
-                abs(plus_di - minus_di)
-                / denominator
-            ) * 100
+            continue
+
+        dx = (
+            abs(plus_di - minus_di)
+            / denominator
+        ) * 100
 
         dx_values.append(dx)
 
@@ -252,375 +361,607 @@ def calculate_adx(data, period=14):
     return sum(dx_values[-period:]) / period
 
 
-# ==========================================
-# SIGNAL GENERATOR
-# ==========================================
+# =====================================================
+# HIGHER TIMEFRAME CANDLES
+# =====================================================
 
-def generate_signal(symbol):
+def aggregate_candles(candles, minutes):
 
-    data = candles[symbol]
+    seconds = minutes * 60
+    groups = {}
 
-    if len(data) < 70:
+    for candle in candles:
+
+        bucket = candle["epoch"] // seconds
+
+        groups.setdefault(bucket, []).append(candle)
+
+    result = []
+
+    for bucket in sorted(groups):
+
+        group = sorted(
+            groups[bucket],
+            key=lambda item: item["epoch"]
+        )
+
+        if len(group) != minutes:
+            continue
+
+        expected = [
+            bucket * seconds + i * 60
+            for i in range(minutes)
+        ]
+
+        actual = [
+            item["epoch"]
+            for item in group
+        ]
+
+        if actual != expected:
+            continue
+
+        result.append({
+            "epoch": group[0]["epoch"],
+            "open": group[0]["open"],
+            "high": max(
+                item["high"] for item in group
+            ),
+            "low": min(
+                item["low"] for item in group
+            ),
+            "close": group[-1]["close"]
+        })
+
+    return result
+
+
+# =====================================================
+# SIGNAL ANALYSIS
+# =====================================================
+
+def analyze_market(symbol):
+
+    candles = market_data[symbol]
+
+    if len(candles) < MIN_CANDLES:
         return None
 
-    closes = [c["close"] for c in data]
+    closes = [
+        item["close"]
+        for item in candles
+    ]
 
-    fast = ema(closes, FAST_EMA)
-    middle = ema(closes, MID_EMA)
-    slow = ema(closes, SLOW_EMA)
+    current = candles[-1]
 
-    rsi = calculate_rsi(closes, RSI_PERIOD)
-    adx = calculate_adx(data, ADX_PERIOD)
-    atr = calculate_atr(data, ADX_PERIOD)
+    fast = calculate_ema(closes, FAST_EMA)
+    slow = calculate_ema(closes, SLOW_EMA)
+    trend = calculate_ema(closes, TREND_EMA)
 
-    if None in (fast, middle, slow, rsi, adx, atr):
+    current_rsi = calculate_rsi(
+        closes,
+        RSI_PERIOD
+    )
+
+    current_adx = calculate_adx(
+        candles,
+        ADX_PERIOD
+    )
+
+    current_atr = calculate_atr(
+        candles,
+        ATR_PERIOD
+    )
+
+    values = [
+        fast,
+        slow,
+        trend,
+        current_rsi,
+        current_adx,
+        current_atr
+    ]
+
+    if any(value is None for value in values):
         return None
 
-    if atr <= 0 or adx < ADX_MIN:
+    if current["close"] <= 0:
         return None
 
-    direction = None
+    if current_adx < MIN_ADX:
+        return None
+
+    if current_atr <= 0:
+        return None
+
+    candle_range = (
+        current["high"] - current["low"]
+    )
+
+    if candle_range <= 0:
+        return None
+
+    body = abs(
+        current["close"] - current["open"]
+    )
+
+    body_ratio = body / candle_range
+
+    if body_ratio < MIN_BODY_RATIO:
+        return None
+
+    if candle_range > current_atr * MAX_CANDLE_ATR:
+        return None
+
+    candles_5m = aggregate_candles(candles, 5)
+    candles_15m = aggregate_candles(candles, 15)
+
+    if len(candles_5m) < 25:
+        return None
+
+    if len(candles_15m) < 25:
+        return None
+
+    close_5m = [
+        item["close"] for item in candles_5m
+    ]
+
+    close_15m = [
+        item["close"] for item in candles_15m
+    ]
+
+    fast_5m = calculate_ema(close_5m, 9)
+    slow_5m = calculate_ema(close_5m, 21)
+
+    fast_15m = calculate_ema(close_15m, 9)
+    slow_15m = calculate_ema(close_15m, 21)
+
+    if any(
+        value is None
+        for value in [
+            fast_5m,
+            slow_5m,
+            fast_15m,
+            slow_15m
+        ]
+    ):
+        return None
+
+    previous_close = candles[-2]["close"]
 
     if (
-        fast > middle > slow
-        and 52 <= rsi <= 68
+        fast > slow > trend
+        and current["close"] > fast
+        and current["close"] > current["open"]
+        and current["close"] > previous_close
+        and 52 <= current_rsi <= 68
+        and fast_5m > slow_5m
+        and fast_15m > slow_15m
     ):
-        direction = "BUY"
+        return "UP"
 
-    elif (
-        fast < middle < slow
-        and 32 <= rsi <= 48
+    if (
+        fast < slow < trend
+        and current["close"] < fast
+        and current["close"] < current["open"]
+        and current["close"] < previous_close
+        and 32 <= current_rsi <= 48
+        and fast_5m < slow_5m
+        and fast_15m < slow_15m
     ):
-        direction = "SELL"
+        return "DOWN"
 
-    if direction is None:
-        return None
-
-    return {
-        "direction": direction,
-        "atr": atr,
-        "rsi": rsi,
-        "adx": adx
-    }
+    return None
 
 
-# ==========================================
-# OPEN SIGNAL
-# ==========================================
+# =====================================================
+# RESULT CHECK
+# =====================================================
 
-async def open_signal(session, symbol, entry, epoch):
+async def check_result(session, symbol, candle):
 
-    if symbol in pending:
+    pending = pending_signals.get(symbol)
+
+    if not pending:
+        return
+
+    if candle["epoch"] < pending["settle_epoch"]:
+        return
+
+    entry = pending["entry"]
+    exit_price = candle["close"]
+    direction = pending["direction"]
+
+    if exit_price == entry:
+        result = "DRAW"
+
+    elif direction == "UP":
+        result = (
+            "WIN"
+            if exit_price > entry
+            else "LOSS"
+        )
+
+    else:
+        result = (
+            "WIN"
+            if exit_price < entry
+            else "LOSS"
+        )
+
+    await send_result(
+        session,
+        symbol,
+        direction,
+        entry,
+        exit_price,
+        result
+    )
+
+    print(
+        f"RESULT {symbol}: {result}"
+    )
+
+    del pending_signals[symbol]
+
+
+# =====================================================
+# PROCESS CLOSED CANDLE
+# =====================================================
+
+async def process_closed_candle(
+    session,
+    symbol,
+    candle
+):
+
+    await check_result(
+        session,
+        symbol,
+        candle
+    )
+
+    if symbol in pending_signals:
         return
 
     now = time.time()
 
-    if now - last_signal_time[symbol] < RESULT_COOLDOWN:
+    previous = last_signal_time.get(symbol, 0)
+
+    if now - previous < COOLDOWN_SECONDS:
         return
 
-    if last_signal_candle.get(symbol) == epoch:
+    direction = analyze_market(symbol)
+
+    if direction is None:
         return
 
-    setup = generate_signal(symbol)
+    entry = candle["close"]
 
-    if not setup:
-        return
-
-    direction = setup["direction"]
-    atr = setup["atr"]
-
-    if direction == "BUY":
-
-        sl = entry - (atr * SL_ATR)
-        tp1 = entry + (atr * TP1_ATR)
-        tp2 = entry + (atr * TP2_ATR)
-        tp3 = entry + (atr * TP3_ATR)
-
-    else:
-
-        sl = entry + (atr * SL_ATR)
-        tp1 = entry - (atr * TP1_ATR)
-        tp2 = entry - (atr * TP2_ATR)
-        tp3 = entry - (atr * TP3_ATR)
-
-    trade = {
-        "symbol": symbol,
+    pending_signals[symbol] = {
         "direction": direction,
         "entry": entry,
-        "sl": sl,
-        "tp1": tp1,
-        "tp2": tp2,
-        "tp3": tp3,
-        "hit": set(),
-        "opened": time.time()
+        "signal_epoch": candle["epoch"],
+        "settle_epoch": (
+            candle["epoch"] + SIGNAL_DURATION
+        )
     }
 
-    pending[symbol] = trade
-
     last_signal_time[symbol] = now
-    last_signal_candle[symbol] = epoch
 
-    message = (
-        f"📊 {symbol} - {direction} SIGNAL\n\n"
-        f"Entry: {entry:.5f}\n"
-        f"Stop Loss: {sl:.5f}\n\n"
-        f"🎯 TP1: {tp1:.5f}\n"
-        f"🎯 TP2: {tp2:.5f}\n"
-        f"🎯 TP3: {tp3:.5f}\n\n"
-        f"RSI: {setup['rsi']:.2f}\n"
-        f"ADX: {setup['adx']:.2f}\n"
-        f"ATR: {atr:.5f}\n\n"
-        f"⏳ Waiting for live results..."
+    await send_signal(
+        session,
+        symbol,
+        direction,
+        entry
     )
 
-    # Entry signals go ONLY to private channel
-    await private_message(session, message)
+    print(
+        f"SIGNAL {symbol}: {direction}"
+    )
 
-    print("NEW SIGNAL:", symbol, direction)
 
+# =====================================================
+# SAVE LIVE CANDLE
+# =====================================================
 
-# ==========================================
-# LIVE RESULT TRACKER
-# ==========================================
+async def save_candle(session, symbol, candle):
 
-async def check_result(session, symbol, price):
+    data = market_data[symbol]
+    epoch = int(candle["epoch"])
 
-    if symbol not in pending:
+    if not data:
+
+        data.append(candle)
+        last_candle_epoch[symbol] = epoch
         return
 
-    trade = pending[symbol]
+    previous_epoch = last_candle_epoch.get(symbol)
 
-    direction = trade["direction"]
+    if previous_epoch is None:
 
-    # Check stop loss first
-    if direction == "BUY":
-        sl_hit = price <= trade["sl"]
-    else:
-        sl_hit = price >= trade["sl"]
+        data.append(candle)
+        last_candle_epoch[symbol] = epoch
+        return
 
-    if sl_hit:
+    if epoch == previous_epoch:
 
-        hit_count = len(trade["hit"])
+        data[-1] = candle
+        return
 
-        message = (
-            f"❌ {symbol} - STOP LOSS HIT\n\n"
-            f"Direction: {direction}\n"
-            f"Entry: {trade['entry']:.5f}\n"
-            f"Exit: {price:.5f}\n\n"
-            f"Targets achieved: {hit_count}/3\n"
-            f"SL: {trade['sl']:.5f}\n"
-            f"Result: LOSS"
+    if epoch < previous_epoch:
+        return
+
+    closed_candle = data[-1]
+
+    await process_closed_candle(
+        session,
+        symbol,
+        closed_candle
+    )
+
+    data.append(candle)
+
+    if len(data) > 1500:
+        market_data[symbol] = data[-1500:]
+
+    last_candle_epoch[symbol] = epoch
+
+
+# =====================================================
+# DISCOVER REQUIRED MARKETS ONLY
+# =====================================================
+
+async def discover_markets(ws):
+
+    await ws.send(
+        json.dumps({
+            "active_symbols": "full",
+            "req_id": 1
+        })
+    )
+
+    while True:
+
+        message = await asyncio.wait_for(
+            ws.recv(),
+            timeout=30
         )
 
-        # Loss is private ONLY
-        await private_message(session, message)
+        data = json.loads(message)
 
-        del pending[symbol]
+        if "error" in data:
+            raise RuntimeError(str(data["error"]))
 
-        print("STOP LOSS:", symbol)
-
-        return
-
-    # Check all targets independently
-    targets = [
-        ("TP1", trade["tp1"]),
-        ("TP2", trade["tp2"]),
-        ("TP3", trade["tp3"])
-    ]
-
-    for target_name, target_price in targets:
-
-        if target_name in trade["hit"]:
+        if data.get("req_id") != 1:
             continue
 
-        if direction == "BUY":
-            reached = price >= target_price
-        else:
-            reached = price <= target_price
+        results = data.get("active_symbols", [])
 
-        if reached:
+        selected = []
 
-            trade["hit"].add(target_name)
+        for item in results:
 
-            count = len(trade["hit"])
-
-            message = (
-                f"✅ {symbol} - {target_name} HIT!\n\n"
-                f"Direction: {direction}\n"
-                f"Entry: {trade['entry']:.5f}\n"
-                f"Target: {target_price:.5f}\n"
-                f"Current Price: {price:.5f}\n\n"
-                f"🎯 Targets achieved: {count}/3\n"
-                f"Result: WIN"
+            symbol = (
+                item.get("underlying_symbol")
+                or item.get("symbol")
             )
 
-            # Private gets every successful target
-            await private_message(session, message)
+            if not symbol:
+                continue
 
-            # Public gets ONLY successful targets
-            await public_message(session, message)
+            if not is_wanted_market(symbol):
+                continue
 
-            print(symbol, target_name, "HIT")
+            if item.get("exchange_is_open") == 0:
+                continue
 
-            if target_name == "TP3":
+            if item.get("is_trading_suspended") in (1, True):
+                continue
 
-                final_message = (
-                    f"🏆 {symbol} - ALL TARGETS COMPLETED\n\n"
-                    f"TP1: HIT ✅\n"
-                    f"TP2: HIT ✅\n"
-                    f"TP3: HIT ✅\n\n"
-                    f"Final Result: 3/3 TARGETS HIT"
-                )
+            name = (
+                item.get("underlying_symbol_name")
+                or item.get("display_name")
+                or symbol
+            )
 
-                await private_message(session, final_message)
-                await public_message(session, final_message)
+            symbol_names[symbol] = name
+            selected.append(symbol)
 
-                del pending[symbol]
+        selected = sorted(set(selected))
 
-                print("ALL TARGETS COMPLETED:", symbol)
+        if not selected:
+            raise RuntimeError(
+                "No open selected markets found."
+            )
 
-                return
-
-
-# ==========================================
-# CANDLE MANAGEMENT
-# ==========================================
-
-async def process_tick(session, symbol, tick):
-
-    price = float(tick["quote"])
-    epoch = int(tick["epoch"])
-
-    await check_result(session, symbol, price)
-
-    minute = epoch // TIMEFRAME
-
-    if symbol not in live_candles:
-
-        live_candles[symbol] = {
-            "minute": minute,
-            "open": price,
-            "high": price,
-            "low": price,
-            "close": price
-        }
-
-        return
-
-    current = live_candles[symbol]
-
-    if minute == current["minute"]:
-
-        current["high"] = max(current["high"], price)
-        current["low"] = min(current["low"], price)
-        current["close"] = price
-
-        return
-
-    if minute > current["minute"]:
-
-        # Close previous candle
-        candles[symbol].append(current.copy())
-
-        if len(candles[symbol]) > 300:
-            candles[symbol] = candles[symbol][-300:]
-
-        # Start new candle
-        live_candles[symbol] = {
-            "minute": minute,
-            "open": price,
-            "high": price,
-            "low": price,
-            "close": price
-        }
-
-        # Generate signal only on a new closed candle
-        await open_signal(
-            session,
-            symbol,
-            price,
-            current["minute"]
+        print(
+            f"Selected {len(selected)} required markets."
         )
 
+        for symbol in selected:
+            print("Selected market:", symbol)
 
-# ==========================================
-# DERIV HISTORICAL DATA
-# ==========================================
+        return selected
 
-async def load_history(ws):
 
-    requests = {}
+# =====================================================
+# SUBSCRIBE SELECTED MARKETS
+# =====================================================
 
-    for index, symbol in enumerate(SYMBOLS):
+async def subscribe_markets(ws, symbols):
 
-        req_id = index + 1
+    for index, symbol in enumerate(symbols):
 
-        requests[req_id] = symbol
+        req_id = 1000 + index
+        request_symbols[req_id] = symbol
 
-        await ws.send(json.dumps({
+        request = {
             "ticks_history": symbol,
-            "adjust_start_time": 1,
+            "style": "candles",
+            "granularity": GRANULARITY,
             "count": HISTORY_COUNT,
             "end": "latest",
-            "granularity": TIMEFRAME,
-            "style": "candles",
+            "subscribe": 1,
             "req_id": req_id
-        }))
+        }
 
-    remaining = set(requests.keys())
+        await ws.send(
+            json.dumps(request)
+        )
 
-    while remaining:
+        print(
+            "Subscription requested:",
+            symbol
+        )
 
-        response = json.loads(await ws.recv())
+        await asyncio.sleep(SUBSCRIBE_DELAY)
 
-        req_id = response.get("req_id")
+    print("All selected market requests sent.")
 
-        if req_id not in remaining:
-            continue
 
-        if "error" in response:
+# =====================================================
+# HANDLE DERIV RESPONSE
+# =====================================================
 
-            print("History error:", response["error"])
-            remaining.remove(req_id)
-            continue
+async def handle_message(session, message):
 
-        symbol = requests[req_id]
+    try:
+        data = json.loads(message)
 
-        history = response.get("candles", [])
+    except json.JSONDecodeError:
+        return
 
-        candles[symbol] = [
-            {
-                "epoch": int(c["epoch"]),
-                "open": float(c["open"]),
-                "high": float(c["high"]),
-                "low": float(c["low"]),
-                "close": float(c["close"])
+    req_id = data.get("req_id")
+    symbol = request_symbols.get(req_id)
+
+    if "error" in data:
+
+        error = data["error"]
+        code = error.get("code", "")
+
+        print(
+            "Deriv API error:",
+            code,
+            error.get("message", "")
+        )
+
+        if code == "MarketIsClosed" and symbol:
+            active_symbols.discard(symbol)
+            print("Closed market skipped:", symbol)
+
+        return
+
+    msg_type = data.get("msg_type")
+
+    if msg_type == "candles":
+
+        if not symbol:
+            symbol = (
+                data.get("echo_req", {})
+                .get("ticks_history")
+            )
+
+        if not symbol or not is_wanted_market(symbol):
+            return
+
+        parsed = []
+
+        for item in data.get("candles", []):
+
+            try:
+
+                parsed.append({
+                    "epoch": int(item["epoch"]),
+                    "open": float(item["open"]),
+                    "high": float(item["high"]),
+                    "low": float(item["low"]),
+                    "close": float(item["close"])
+                })
+
+            except (
+                KeyError,
+                TypeError,
+                ValueError
+            ):
+                continue
+
+        if parsed:
+
+            parsed.sort(
+                key=lambda item: item["epoch"]
+            )
+
+            market_data[symbol] = parsed[-1500:]
+
+            last_candle_epoch[symbol] = (
+                market_data[symbol][-1]["epoch"]
+            )
+
+            print(
+                f"History loaded: {symbol} "
+                f"({len(parsed)} candles)"
+            )
+
+    elif msg_type == "ohlc":
+
+        item = data.get("ohlc")
+
+        if not item:
+            return
+
+        if not symbol:
+            symbol = item.get("symbol")
+
+        if not symbol or not is_wanted_market(symbol):
+            return
+
+        try:
+
+            candle = {
+                "epoch": int(item["open_time"]),
+                "open": float(item["open"]),
+                "high": float(item["high"]),
+                "low": float(item["low"]),
+                "close": float(item["close"])
             }
-            for c in history
-        ]
 
-        remaining.remove(req_id)
+            await save_candle(
+                session,
+                symbol,
+                candle
+            )
 
-        print("History loaded:", symbol, len(candles[symbol]))
+        except (
+            KeyError,
+            TypeError,
+            ValueError
+        ) as error:
+
+            print(
+                "Candle error:",
+                str(error)
+            )
 
 
-# ==========================================
-# MAIN CONNECTION
-# ==========================================
+# =====================================================
+# MAIN BOT
+# =====================================================
 
 async def run_bot():
 
-    if not all([
-        APP_ID,
-        BOT_TOKEN,
-        PRIVATE_CHANNEL,
-        PUBLIC_CHANNEL
-    ]):
+    if not BOT_TOKEN:
+        raise ValueError("BOT_TOKEN is missing.")
 
-        raise ValueError(
-            "Missing environment variables: "
-            "DERIV_APP_ID, BOT_TOKEN, PRIVATE_CHANNEL, PUBLIC_CHANNEL"
-        )
+    if not PRIVATE_CHANNEL:
+        raise ValueError("PRIVATE_CHANNEL is missing.")
+
+    if not PUBLIC_CHANNEL:
+        raise ValueError("PUBLIC_CHANNEL is missing.")
+
+    print(
+        "Boom Crash Volatility Step Signal Bot starting."
+    )
 
     async with aiohttp.ClientSession() as session:
 
@@ -628,75 +969,70 @@ async def run_bot():
 
             try:
 
+                market_data.clear()
+                last_candle_epoch.clear()
+                request_symbols.clear()
+                active_symbols.clear()
+
                 print("Connecting to Deriv...")
 
                 async with websockets.connect(
-                    WS_URL,
+                    DERIV_URL,
                     ping_interval=20,
-                    ping_timeout=20,
-                    close_timeout=10
+                    ping_timeout=30,
+                    close_timeout=10,
+                    max_size=10000000
                 ) as ws:
 
-                    print("Connected to Deriv!")
+                    print("Connected to Deriv.")
 
-                    await load_history(ws)
+                    symbols = await discover_markets(ws)
 
-                    for symbol in SYMBOLS:
+                    active_symbols.update(symbols)
 
-                        await ws.send(json.dumps({
-                            "ticks": symbol,
-                            "subscribe": 1
-                        }))
-
-                    await private_message(
-                        session,
-                        "🟢 BOOM CRASH SIGNAL SYSTEM STARTED\n\n"
-                        "Deriv live connection established.\n"
-                        "TP1 / TP2 / TP3 tracking activated.\n"
-                        "Public channel: Winning TP results only."
+                    await subscribe_markets(
+                        ws,
+                        symbols
                     )
 
-                    print("Live tick subscriptions started.")
+                    print(
+                        "Waiting for selected market data..."
+                    )
 
-                    async for raw_message in ws:
+                    async for message in ws:
 
-                        response = json.loads(raw_message)
-
-                        if "error" in response:
-
-                            print("Deriv API error:", response["error"])
-                            continue
-
-                        tick = response.get("tick")
-
-                        if not tick:
-                            continue
-
-                        symbol = tick.get("symbol")
-
-                        if symbol not in SYMBOLS:
-                            continue
-
-                        await process_tick(
+                        await handle_message(
                             session,
-                            symbol,
-                            tick
+                            message
                         )
 
             except asyncio.CancelledError:
                 raise
 
-            except Exception as e:
+            except Exception as error:
 
-                print("Connection error:", str(e))
+                print(
+                    "Connection error:",
+                    str(error)
+                )
 
-                await asyncio.sleep(10)
+                print(
+                    f"Reconnecting in {RECONNECT_SECONDS} seconds."
+                )
+
+                await asyncio.sleep(
+                    RECONNECT_SECONDS
+                )
 
 
-# ==========================================
-# START PROGRAM
-# ==========================================
+# =====================================================
+# START BOT
+# =====================================================
 
 if __name__ == "__main__":
 
-    asyncio.run(run_bot())
+    try:
+        asyncio.run(run_bot())
+
+    except KeyboardInterrupt:
+        print("Bot stopped.")
