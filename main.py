@@ -53,12 +53,8 @@ tick_subscriptions = {}
 # =====================================================
 
 def is_wanted_market(symbol):
-
     return bool(
-        re.fullmatch(
-            r"(BOOM|CRASH)\d+N?",
-            symbol
-        )
+        re.fullmatch(r"(BOOM|CRASH)\d+N?", symbol)
     )
 
 
@@ -78,7 +74,6 @@ async def telegram_send(session, channel, message):
     )
 
     try:
-
         async with session.post(
             url,
             json={
@@ -139,7 +134,7 @@ async def send_result(
         "Duration: 10 Minutes"
     )
 
-    # PRIVATE CHANNEL: ALL RESULTS
+    # PRIVATE: ALL RESULTS
 
     await telegram_send(
         session,
@@ -147,10 +142,9 @@ async def send_result(
         message
     )
 
-    # PUBLIC CHANNEL: WIN ONLY
+    # PUBLIC: WIN ONLY
 
     if result == "WIN":
-
         await telegram_send(
             session,
             PUBLIC_CHANNEL,
@@ -172,7 +166,6 @@ def calculate_ema(values, period):
     multiplier = 2 / (period + 1)
 
     for value in values[period:]:
-
         result = (
             (value - result) * multiplier
             + result
@@ -190,9 +183,7 @@ def aggregate_15m_candles(candles):
     groups = {}
 
     for candle in candles:
-
         bucket = candle["epoch"] // 900
-
         groups.setdefault(bucket, []).append(candle)
 
     result = []
@@ -221,21 +212,11 @@ def aggregate_15m_candles(candles):
             continue
 
         result.append({
-
             "epoch": group[0]["epoch"],
-
             "open": group[0]["open"],
-
-            "high": max(
-                item["high"] for item in group
-            ),
-
-            "low": min(
-                item["low"] for item in group
-            ),
-
+            "high": max(item["high"] for item in group),
+            "low": min(item["low"] for item in group),
             "close": group[-1]["close"]
-
         })
 
     return result
@@ -266,17 +247,13 @@ def check_15m_confirmation(symbol):
         return None
 
     if symbol.startswith("BOOM"):
-
         if ema10 > ema30:
             return "UP"
-
         return None
 
     if symbol.startswith("CRASH"):
-
         if ema10 < ema30:
             return "DOWN"
-
         return None
 
     return None
@@ -411,11 +388,11 @@ async def finish_signal(
         f"Entry={entry} Exit={exit_price}"
     )
 
-    del pending_signals[symbol]
+    pending_signals.pop(symbol, None)
 
 
 # =====================================================
-# LIVE TICK PROFIT CHECK
+# SPIKE DETECTION AND EXACT PRICE LOCK
 # =====================================================
 
 async def process_live_tick(
@@ -443,33 +420,89 @@ async def process_live_tick(
     entry = pending["entry"]
     direction = pending["direction"]
 
-    # BOOM BUY:
-    # ANY PRICE ABOVE ENTRY = WIN
+    # -------------------------------------------------
+    # BOOM:
+    # Save highest price.
+    # First downward tick after a favorable move
+    # confirms reversal and sends WIN at saved high.
+    # -------------------------------------------------
 
-    if direction == "UP" and price > entry:
+    if direction == "UP":
 
-        await finish_signal(
-            session,
-            symbol,
-            price,
-            "WIN"
-        )
+        if price > pending["best_price"]:
 
-        return
+            pending["best_price"] = price
+            pending["spike_seen"] = True
 
-    # CRASH SELL:
-    # ANY PRICE BELOW ENTRY = WIN
+            print(
+                f"BOOM SPIKE {symbol}: "
+                f"Highest={pending['best_price']}"
+            )
 
-    if direction == "DOWN" and price < entry:
+            return
 
-        await finish_signal(
-            session,
-            symbol,
-            price,
-            "WIN"
-        )
+        if (
+            pending["spike_seen"]
+            and price < pending["best_price"]
+        ):
 
-        return
+            locked_price = pending["best_price"]
+
+            print(
+                f"BOOM SPIKE LOCKED {symbol}: "
+                f"{locked_price}"
+            )
+
+            await finish_signal(
+                session,
+                symbol,
+                locked_price,
+                "WIN"
+            )
+
+            return
+
+    # -------------------------------------------------
+    # CRASH:
+    # Save lowest price.
+    # First upward tick after a favorable move
+    # confirms reversal and sends WIN at saved low.
+    # -------------------------------------------------
+
+    elif direction == "DOWN":
+
+        if price < pending["best_price"]:
+
+            pending["best_price"] = price
+            pending["spike_seen"] = True
+
+            print(
+                f"CRASH SPIKE {symbol}: "
+                f"Lowest={pending['best_price']}"
+            )
+
+            return
+
+        if (
+            pending["spike_seen"]
+            and price > pending["best_price"]
+        ):
+
+            locked_price = pending["best_price"]
+
+            print(
+                f"CRASH SPIKE LOCKED {symbol}: "
+                f"{locked_price}"
+            )
+
+            await finish_signal(
+                session,
+                symbol,
+                locked_price,
+                "WIN"
+            )
+
+            return
 
 
 # =====================================================
@@ -491,27 +524,39 @@ async def timeout_monitor(session):
                 if not pending:
                     continue
 
-                elapsed = (
-                    now - pending["created_at"]
-                )
+                elapsed = now - pending["created_at"]
 
                 if elapsed < SIGNAL_DURATION:
                     continue
 
-                price = latest_prices.get(symbol)
-
-                if price is None:
-                    price = pending["entry"]
-
                 entry = pending["entry"]
                 direction = pending["direction"]
 
-                if price == entry:
+                price = latest_prices.get(symbol)
 
+                # If a favorable spike was already recorded,
+                # use its exact best price at timeout.
+
+                if pending["spike_seen"]:
+
+                    best_price = pending["best_price"]
+
+                    await finish_signal(
+                        session,
+                        symbol,
+                        best_price,
+                        "WIN"
+                    )
+
+                    continue
+
+                if price is None:
+                    price = entry
+
+                if price == entry:
                     result = "DRAW"
 
                 elif direction == "UP":
-
                     result = (
                         "WIN"
                         if price > entry
@@ -519,7 +564,6 @@ async def timeout_monitor(session):
                     )
 
                 else:
-
                     result = (
                         "WIN"
                         if price < entry
@@ -576,10 +620,16 @@ async def process_closed_candle(
 
         "entry": entry,
 
+        # Highest price for BOOM,
+        # lowest price for CRASH.
+
+        "best_price": entry,
+
+        "spike_seen": False,
+
         "signal_epoch": candle["epoch"],
 
         "created_at": now
-
     }
 
     last_signal_time[symbol] = now
@@ -592,7 +642,8 @@ async def process_closed_candle(
     )
 
     print(
-        f"SIGNAL {symbol}: {direction}"
+        f"SIGNAL {symbol}: {direction} "
+        f"Entry={entry}"
     )
 
 
@@ -647,7 +698,6 @@ async def save_candle(session, symbol, candle):
     data.append(candle)
 
     if len(data) > 2000:
-
         market_data[symbol] = data[-2000:]
 
     last_candle_epoch[symbol] = epoch
@@ -661,11 +711,8 @@ async def discover_markets(ws):
 
     await ws.send(
         json.dumps({
-
             "active_symbols": "full",
-
             "req_id": 1
-
         })
     )
 
@@ -720,7 +767,6 @@ async def discover_markets(ws):
         selected = sorted(set(selected))
 
         if not selected:
-
             raise RuntimeError(
                 "No open Boom or Crash markets found."
             )
@@ -730,11 +776,7 @@ async def discover_markets(ws):
         )
 
         for symbol in selected:
-
-            print(
-                "Selected market:",
-                symbol
-            )
+            print("Selected market:", symbol)
 
         return selected
 
@@ -768,17 +810,11 @@ async def subscribe_markets(ws, symbols):
             "subscribe": 1,
 
             "req_id": candle_req_id
-
         }
 
-        await ws.send(
-            json.dumps(request)
-        )
+        await ws.send(json.dumps(request))
 
-        print(
-            "Candle subscription:",
-            symbol
-        )
+        print("Candle subscription:", symbol)
 
         await asyncio.sleep(SUBSCRIBE_DELAY)
 
@@ -795,17 +831,11 @@ async def subscribe_markets(ws, symbols):
             "subscribe": 1,
 
             "req_id": tick_req_id
-
         }
 
-        await ws.send(
-            json.dumps(tick_request)
-        )
+        await ws.send(json.dumps(tick_request))
 
-        print(
-            "Live tick subscription:",
-            symbol
-        )
+        print("Live tick subscription:", symbol)
 
         await asyncio.sleep(0.2)
 
@@ -821,7 +851,6 @@ async def subscribe_markets(ws, symbols):
 async def handle_message(session, message):
 
     try:
-
         data = json.loads(message)
 
     except json.JSONDecodeError:
@@ -884,10 +913,7 @@ async def handle_message(session, message):
             ValueError
         ) as error:
 
-            print(
-                "Tick error:",
-                str(error)
-            )
+            print("Tick error:", str(error))
 
         return
 
@@ -898,7 +924,6 @@ async def handle_message(session, message):
     if msg_type == "candles":
 
         if not symbol:
-
             symbol = (
                 data.get("echo_req", {})
                 .get("ticks_history")
@@ -924,7 +949,6 @@ async def handle_message(session, message):
                     "low": float(item["low"]),
 
                     "close": float(item["close"])
-
                 })
 
             except (
@@ -983,7 +1007,6 @@ async def handle_message(session, message):
                 "low": float(item["low"]),
 
                 "close": float(item["close"])
-
             }
 
             await save_candle(
@@ -998,10 +1021,7 @@ async def handle_message(session, message):
             ValueError
         ) as error:
 
-            print(
-                "Candle error:",
-                str(error)
-            )
+            print("Candle error:", str(error))
 
 
 # =====================================================
@@ -1019,9 +1039,7 @@ async def run_bot():
     if not PUBLIC_CHANNEL:
         raise ValueError("PUBLIC_CHANNEL is missing.")
 
-    print(
-        "Boom and Crash Signal Bot Starting."
-    )
+    print("Boom and Crash Signal Bot Starting.")
 
     async with aiohttp.ClientSession() as session:
 
@@ -1047,9 +1065,7 @@ async def run_bot():
 
                     latest_prices.clear()
 
-                    print(
-                        "Connecting to Deriv..."
-                    )
+                    print("Connecting to Deriv...")
 
                     async with websockets.connect(
 
@@ -1065,9 +1081,7 @@ async def run_bot():
 
                     ) as ws:
 
-                        print(
-                            "Connected to Deriv."
-                        )
+                        print("Connected to Deriv.")
 
                         symbols = await discover_markets(ws)
 
@@ -1125,11 +1139,7 @@ async def run_bot():
 if __name__ == "__main__":
 
     try:
-
         asyncio.run(run_bot())
 
     except KeyboardInterrupt:
-
-        print(
-            "Bot stopped."
-        )
+        print("Bot stopped.")
