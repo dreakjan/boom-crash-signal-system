@@ -142,14 +142,13 @@ async def send_result(
         message
     )
 
-    # PUBLIC: WIN ONLY
+    # PUBLIC: ALL RESULTS (WIN, LOSS, DRAW)
 
-    if result == "WIN":
-        await telegram_send(
-            session,
-            PUBLIC_CHANNEL,
-            message
-        )
+    await telegram_send(
+        session,
+        PUBLIC_CHANNEL,
+        message
+    )
 
 
 # =====================================================
@@ -420,12 +419,7 @@ async def process_live_tick(
     entry = pending["entry"]
     direction = pending["direction"]
 
-    # -------------------------------------------------
-    # BOOM:
-    # Save highest price.
-    # First downward tick after a favorable move
-    # confirms reversal and sends WIN at saved high.
-    # -------------------------------------------------
+    # BOOM: SAVE HIGHEST PRICE
 
     if direction == "UP":
 
@@ -462,12 +456,7 @@ async def process_live_tick(
 
             return
 
-    # -------------------------------------------------
-    # CRASH:
-    # Save lowest price.
-    # First upward tick after a favorable move
-    # confirms reversal and sends WIN at saved low.
-    # -------------------------------------------------
+    # CRASH: SAVE LOWEST PRICE
 
     elif direction == "DOWN":
 
@@ -533,9 +522,6 @@ async def timeout_monitor(session):
                 direction = pending["direction"]
 
                 price = latest_prices.get(symbol)
-
-                # If a favorable spike was already recorded,
-                # use its exact best price at timeout.
 
                 if pending["spike_seen"]:
 
@@ -619,9 +605,6 @@ async def process_closed_candle(
         "direction": direction,
 
         "entry": entry,
-
-        # Highest price for BOOM,
-        # lowest price for CRASH.
 
         "best_price": entry,
 
@@ -789,8 +772,6 @@ async def subscribe_markets(ws, symbols):
 
     for index, symbol in enumerate(symbols):
 
-        # CANDLE SUBSCRIPTION
-
         candle_req_id = 1000 + index
 
         request_symbols[candle_req_id] = symbol
@@ -817,8 +798,6 @@ async def subscribe_markets(ws, symbols):
         print("Candle subscription:", symbol)
 
         await asyncio.sleep(SUBSCRIBE_DELAY)
-
-        # LIVE TICK SUBSCRIPTION
 
         tick_req_id = 5000 + index
 
@@ -877,10 +856,6 @@ async def handle_message(session, message):
 
     msg_type = data.get("msg_type")
 
-    # ================================================
-    # LIVE TICKS
-    # ================================================
-
     if msg_type == "tick":
 
         item = data.get("tick")
@@ -916,10 +891,6 @@ async def handle_message(session, message):
             print("Tick error:", str(error))
 
         return
-
-    # ================================================
-    # CANDLE HISTORY
-    # ================================================
 
     if msg_type == "candles":
 
@@ -976,10 +947,6 @@ async def handle_message(session, message):
             )
 
         return
-
-    # ================================================
-    # LIVE OHLC
-    # ================================================
 
     if msg_type == "ohlc":
 
