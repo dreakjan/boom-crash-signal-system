@@ -4,7 +4,6 @@ import time
 import asyncio
 import socket
 from collections import defaultdict
-from urllib.parse import urlencode
 
 import aiohttp
 
@@ -26,18 +25,12 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 PRIVATE_CHANNEL = os.getenv("PRIVATE_CHANNEL", "").strip()
 PUBLIC_CHANNEL = os.getenv("PUBLIC_CHANNEL", "").strip()
 
-DERIV_HOST = "ws.derivws.com"
-DERIV_PATH = "/websockets/v3"
+DERIV_HOST = "api.derivws.com"
+DERIV_PATH = "/trading/v1/options/ws/public"
 
-def make_deriv_url():
-    # Keep the legacy WebSocket API because the requests below
-    # (active_symbols, ticks_history, ping) use that API.
-    return (
-        f"wss://{DERIV_HOST}{DERIV_PATH}?"
-        + urlencode({"app_id": APP_ID})
-    ) if APP_ID else ""
-
-DERIV_URL = make_deriv_url()
+# New Deriv public market-data WebSocket. No App ID or login is
+# required for public market-data requests (active_symbols/ticks_history).
+DERIV_URL = f"wss://{DERIV_HOST}{DERIV_PATH}"
 
 MARKETS = {
     "frxXAUUSD": "XAUUSD",
@@ -95,7 +88,7 @@ def format_price(symbol, price):
 
 def safe_endpoint_for_log():
     # Never print the App ID in logs.
-    return f"wss://{DERIV_HOST}{DERIV_PATH}?app_id=REDACTED"
+    return f"wss://{DERIV_HOST}{DERIV_PATH}"
 
 
 # ============================================================
@@ -752,8 +745,6 @@ async def run_connected_session(session):
 async def run_bot():
     missing = []
 
-    if not APP_ID:
-        missing.append("DERIV_APP_ID")
     if not BOT_TOKEN:
         missing.append("BOT_TOKEN")
     if not PRIVATE_CHANNEL:
@@ -764,11 +755,6 @@ async def run_bot():
             "Missing Railway variable(s): " + ", ".join(missing)
         )
 
-    if not APP_ID.isdigit():
-        raise RuntimeError(
-            "DERIV_APP_ID must contain only the numeric Deriv App ID."
-        )
-
     log("BOT_STARTING: Gold + seven major Forex pairs")
     log("DERIV_ENDPOINT:", safe_endpoint_for_log())
     log("SIGNALS_CHANNEL: PRIVATE_CHANNEL")
@@ -776,6 +762,7 @@ async def run_bot():
     log("TRADING_MODE: signal-only; no orders are placed")
     log("STRATEGY: M15 EMA20/50 trend + M5 EMA9/21 cross + RSI + ADX + ATR")
     log("NOTICE: pending signals are kept in memory and reset after restart")
+    log("DERIV_API: New public market-data WebSocket; App ID not required for this feed")
 
     await diagnose_deriv_dns()
 
