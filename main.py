@@ -53,9 +53,24 @@ RECONNECT_SECONDS = 20
 COOLDOWN_SECONDS = 2700
 MIN_ADX = 18.0
 
-ATR_SL_MULTIPLIER = 1.5
-ATR_TP1_MULTIPLIER = 1.2
-ATR_TP2_MULTIPLIER = 2.0
+# Fixed risk/reward for every configured market.
+# Forex pip conventions: non-JPY pairs = 0.0001, JPY pairs = 0.01.
+# XAUUSD is configured here as 1 pip = $0.10 (confirm your broker's
+# quote convention before live use; some platforms call $0.01 one pip).
+PIP_SIZE = {
+    "frxXAUUSD": 0.10,
+    "frxEURUSD": 0.0001,
+    "frxGBPUSD": 0.0001,
+    "frxUSDJPY": 0.01,
+    "frxUSDCHF": 0.0001,
+    "frxUSDCAD": 0.0001,
+    "frxAUDUSD": 0.0001,
+    "frxNZDUSD": 0.0001,
+}
+
+STOP_LOSS_PIPS = 5.0
+TAKE_PROFIT_PIPS = 15.0
+RISK_REWARD_TEXT = "1:3"
 
 MAX_TRADE_CANDLES = 48
 
@@ -169,9 +184,11 @@ async def send_signal(session, symbol, signal):
         f"Direction: {signal['direction']}\n"
         "Timeframe: M5\n\n"
         f"Entry: {format_price(symbol, signal['entry'])}\n"
-        f"Stop Loss: {format_price(symbol, signal['sl'])}\n"
-        f"Take Profit 1: {format_price(symbol, signal['tp1'])}\n"
-        f"Take Profit 2: {format_price(symbol, signal['tp2'])}\n\n"
+        f"Stop Loss: {format_price(symbol, signal['sl'])} "
+        f"({STOP_LOSS_PIPS:g} pips)\n"
+        f"Take Profit: {format_price(symbol, signal['tp'])} "
+        f"({TAKE_PROFIT_PIPS:g} pips)\n"
+        f"Risk/Reward: {RISK_REWARD_TEXT}\n\n"
         "Signal only — manage risk carefully."
     )
 
@@ -555,21 +572,29 @@ def analyze_market(m5, m15):
 
     entry = current["close"]
 
+    pip = PIP_SIZE.get(symbol)
+    if pip is None or pip <= 0:
+        log("PIP_SIZE_NOT_CONFIGURED:", symbol)
+        return None
+
+    # Every market uses exactly 5 pips risk and 15 pips reward (1:3).
+    risk_distance = STOP_LOSS_PIPS * pip
+    reward_distance = TAKE_PROFIT_PIPS * pip
+
     if direction == "BUY":
-        stop = entry - atr * ATR_SL_MULTIPLIER
-        target_1 = entry + atr * ATR_TP1_MULTIPLIER
-        target_2 = entry + atr * ATR_TP2_MULTIPLIER
+        stop = entry - risk_distance
+        target = entry + reward_distance
     else:
-        stop = entry + atr * ATR_SL_MULTIPLIER
-        target_1 = entry - atr * ATR_TP1_MULTIPLIER
-        target_2 = entry - atr * ATR_TP2_MULTIPLIER
+        stop = entry + risk_distance
+        target = entry - reward_distance
 
     return {
         "direction": direction,
         "entry": entry,
         "sl": stop,
-        "tp1": target_1,
-        "tp2": target_2,
+        "tp": target,
+        "sl_pips": STOP_LOSS_PIPS,
+        "tp_pips": TAKE_PROFIT_PIPS,
         "epoch": current["epoch"],
     }
 
@@ -594,12 +619,10 @@ async def check_trade_result(session, symbol, candle):
 
     if direction == "BUY":
         stop_hit = candle["low"] <= trade["sl"]
-        tp1_hit = candle["high"] >= trade["tp1"]
-        tp2_hit = candle["high"] >= trade["tp2"]
+        tp_hit = candle["high"] >= trade["tp"]
     else:
         stop_hit = candle["high"] >= trade["sl"]
-        tp1_hit = candle["low"] <= trade["tp1"]
-        tp2_hit = candle["low"] <= trade["tp2"]
+        tp_hit = candle["low"] <= trade["tp"]
 
     # Conservative handling: if SL and TP occur in one candle,
     # report SL first because candle data cannot show tick order.
@@ -611,21 +634,13 @@ async def check_trade_result(session, symbol, candle):
         pending_signals.pop(symbol, None)
         return
 
-    if tp2_hit:
+    if tp_hit:
         await send_result(
             session, symbol, direction,
-            "🏆 TP2 HIT", trade["tp2"]
+            "🏆 TAKE PROFIT HIT — 3R TARGET", trade["tp"]
         )
         pending_signals.pop(symbol, None)
         return
-
-    if tp1_hit and not trade["tp1_reported"]:
-        trade["tp1_reported"] = True
-        await send_result(
-            session, symbol, direction,
-            "✅ TP1 HIT — tracking continues to TP2 or SL",
-            trade["tp1"],
-        )
 
     elapsed_candles = (
         candle["epoch"] - trade["signal_epoch"]
@@ -634,7 +649,7 @@ async def check_trade_result(session, symbol, candle):
     if elapsed_candles >= MAX_TRADE_CANDLES:
         await send_result(
             session, symbol, direction,
-            "⌛ TIME EXIT — TP2/SL not reached",
+            "⌛ TIME EXIT — TP/SL not reached",
             candle["close"],
         )
         pending_signals.pop(symbol, None)
@@ -672,9 +687,7 @@ async def scan_one_market(ws, session, symbol):
     pending_signals[symbol] = {
         "direction": signal["direction"],
         "sl": signal["sl"],
-        "tp1": signal["tp1"],
-        "tp2": signal["tp2"],
-        "tp1_reported": False,
+        "tp": signal["tp"],
         "signal_epoch": signal["epoch"],
     }
 
@@ -689,8 +702,10 @@ async def scan_one_market(ws, session, symbol):
         signal["direction"],
         "ENTRY", format_price(symbol, signal["entry"]),
         "SL", format_price(symbol, signal["sl"]),
-        "TP1", format_price(symbol, signal["tp1"]),
-        "TP2", format_price(symbol, signal["tp2"]),
+        "TP", format_price(symbol, signal["tp"]),
+        "SL_PIPS", STOP_LOSS_PIPS,
+        "TP_PIPS", TAKE_PROFIT_PIPS,
+        "RR", RISK_REWARD_TEXT,
         "CANDLE", signal["epoch"],
     )
 
@@ -760,7 +775,9 @@ async def run_bot():
     log("SIGNALS_CHANNEL: PRIVATE_CHANNEL")
     log("RESULTS_CHANNELS: PRIVATE_CHANNEL and PUBLIC_CHANNEL (if configured)")
     log("TRADING_MODE: signal-only; no orders are placed")
-    log("STRATEGY: M15 EMA20/50 trend + M5 EMA9/21 cross + RSI + ADX + ATR")
+    log("STRATEGY: M15 EMA20/50 trend + M5 EMA9/21 cross + RSI + ADX + ATR filter")
+    log("FIXED_RISK_REWARD: SL", STOP_LOSS_PIPS, "pips; TP", TAKE_PROFIT_PIPS, "pips; RR", RISK_REWARD_TEXT)
+    log("PIP_SIZES:", json.dumps(PIP_SIZE, sort_keys=True))
     log("NOTICE: pending signals are kept in memory and reset after restart")
     log("DERIV_API: New public market-data WebSocket; App ID not required for this feed")
 
