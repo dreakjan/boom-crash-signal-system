@@ -16,7 +16,7 @@ import aiohttp
 # DERIV_APP_ID is NOT required by this public endpoint.
 # ============================================================
 
-BUILD_VERSION = "gold-forex-public-ws-v1"
+BUILD_VERSION = "gold-forex-public-ws-v2-symbol-fix"
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 PRIVATE_CHANNEL = os.getenv("PRIVATE_CHANNEL", "").strip()
@@ -196,7 +196,11 @@ async def load_markets(ws):
     if isinstance(rows, list):
         for row in rows:
             if isinstance(row, dict):
-                symbol = str(row.get("symbol", "")).strip()
+                # New Deriv API renamed `symbol` to `underlying_symbol`.
+                # Keep the legacy field as a fallback for compatibility.
+                symbol = str(
+                    row.get("underlying_symbol") or row.get("symbol") or ""
+                ).strip()
                 if symbol:
                     available[symbol.lower()] = symbol
 
@@ -217,11 +221,15 @@ async def load_markets(ws):
 
     if not found:
         sample = [
-            row.get("symbol")
+            {
+                "underlying_symbol": row.get("underlying_symbol"),
+                "symbol": row.get("symbol"),
+                "underlying_symbol_name": row.get("underlying_symbol_name")
+            }
             for row in rows[:20]
             if isinstance(row, dict)
         ] if isinstance(rows, list) else []
-        log("DERIV_AVAILABLE_SYMBOL_SAMPLE:", sample)
+        log("DERIV_AVAILABLE_SYMBOL_SAMPLE:", json.dumps(sample))
         raise RuntimeError(
             "No configured markets found in active_symbols. "
             "Check market availability and symbol names."
